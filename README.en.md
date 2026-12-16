@@ -44,7 +44,7 @@ Then ask your agent something like "open File Transfer in WeChat". The playbook 
 | :--- | :--- | :--- |
 | Read messages | ✅ Background | Uncover a strip of the window (4 pt is enough), then screenshot: pixel-identical to a foreground screenshot except the text caret |
 | Open a chat | ✅ Background | Real pointer on row A, background click on row B opens B: WeChat uses the event coordinates, not the real pointer |
-| Scroll chat history and the chat list | ✅ Background | Background scroll, then an uncovered screenshot, matched the foreground |
+| Scroll chat history and the chat list | ✅ Background | Two options: 1) `wx_scroll.py` dispatches CoreGraphics scroll events with window ID + window-local coordinates via `CGEventPostToPid` (stays in background, pointer untouched; requires Accessibility permission for the script host; verified live on a fully covered WeChat 4.1.8 window for both the chat pane and chat list with zero foreground switch); 2) fallback to Cua `scroll` (background scroll + uncovered screenshot matched foreground) |
 | Type or paste into the open chat | ✅ Background | `type_text` and paste both went into the open chat's input box |
 | Send | ✅ Background, after you confirm | One test message sent in File Transfer: one Return, bubble appeared, foreground check matched |
 | Send a file or image | ⚠️ Tested up to the input box | An image and a zip file were pasted into the box; not sent |
@@ -125,9 +125,11 @@ list_windows({app: "WeChat"})
 set_window_frame({pid: 4242, window_id: 12345, x: 529, y: 267, width: 914, height: 638})
 get_window_state({pid: 4242, window_id: 12345, include_accessibility_tree: false})
 
-// Open a chat and scroll history in the background
+// Open a chat in the background; use wx_scroll.py for continuous trackpad scrolling
 run_steps({pid: 4242, window_id: 12345, delivery_mode: "background",
   steps: [{tool: "click", args: {x: 300, y: 387}}]})
+// Terminal: python3 skills/wechat-cua/scripts/wx_scroll.py up --pane chat --pixels 480
+// Fallback to Cua scroll if the script host lacks Accessibility permission:
 scroll({pid: 4242, window_id: 12345, x: 750, y: 460, direction: "up", amount: 10})
 
 // Type into the open chat; press Return once only after you confirm the title and text
@@ -155,6 +157,8 @@ Why not WeChat's own search box: background-typed text reaches it, but the resul
 1. Make WeChat believe its window is active without raising it (the traffic-light buttons turn from grey to colored).
 2. Post the mouse events straight to WeChat's process (`SLEventPostToPid`), not through the real pointer, so your mouse does not move.
 
+**How background trackpad scrolling works (`wx_scroll.py`).** Following [@unixzii](https://x.com/unixzii/status/2132849057978818857), `wx_scroll.py` uses CoreGraphics `CGEventCreateScrollWheelEvent2` (`kCGScrollEventUnitPixel`) with `CGEventPostToPid`: in `--mode auto`, it emits a ~0.55s, ~40-event phased trackpad sequence (`kCGScrollWheelEventIsContinuous=1`, `CGScrollPhase` `Began → Changed* → Ended`, plus optional `CGMomentumScrollPhase`) for the chat pane, and `ScrollPhase=0` continuous pixel events for the left chat list (measured on WeChat 4.1.8, where the left list ignores non-zero `ScrollPhase`). It also sets the target window number (`field 51`) and `CGEventSetWindowLocation` so events still land on the right pane even when WeChat is fully covered or has hidden auxiliary windows. WeChat stays in the background and the real pointer does not move; pair with `wx_uncover.py` to read the updated frame. Requirement: the terminal/host running `wx_scroll.py` must have macOS Accessibility (`PostEvent`) permission (otherwise exit code 6, and `wx_find.py` falls back to Cua `scroll`).
+
 **Why typing goes to the open chat.** Likely cause: while a chat is open, keys posted to the process are handed to that chat's input box, wherever the caret is. On the Contacts page (no chat input box), background-typed text went into the search box. Foreground keystrokes take the normal system path to the control that has focus, so they reach the search box.
 
 ## Compared with WorkBuddy
@@ -166,7 +170,7 @@ Tencent's WorkBuddy computer-use plugin (MIT licensed) also drives WeChat in the
 | Fresh frame | Captures by window number (`CGWindowListCreateImage`); first posts "app activated" and window-focus events to the pid, then screenshots until it redraws. Whether this works on a covered WeChat was not measured | Uncovered screenshot, pixel-identical to the foreground. Cua's equivalent "activate without raising" (background click on the blank title area; traffic lights turn colored) leaves a fully covered window stale |
 | Reading text | No OCR (Vision is not linked); in the default mode screenshots go only to a cloud model and the main agent never sees them | macOS's built-in Vision OCR; screenshots stay on the Mac |
 | Click | Posted to the pid with the target window number, pointer untouched; screenshots compared before and after | Cua background click, the same kind of approach; checked with a fresh frame |
-| Scroll | WeChat gets a plain pixel wheel posted to the pid after one mouse-move (not trackpad-style phased scrolling) | Cua background scroll, the same kind of approach; works in the chat area and the chat list |
+| Scroll | WeChat gets a plain pixel wheel posted to the pid after one mouse-move (not trackpad-style phased scrolling) | `wx_scroll.py` builds a continuous trackpad phase sequence (`ScrollPhase` / `MomentumPhase` + target coordinates) and posts via `CGEventPostToPid` without moving the pointer; falls back to Cua `scroll` if PostEvent permission is absent |
 | Typing | AX value write or Unicode key events posted to the pid; the background path does not use the clipboard | Cua `type_text`, the same kind of approach; long text via the clipboard, restored in full afterwards |
 | Return to send | Return is flagged separately as "not verifiable" and takes another delivery path | One background Return sent the message; checked with a fresh frame |
 | Finding a contact | No dedicated tool; the cloud model directs "click search, type, click result" | Workflow 2: background list scroll + OCR, background click only on an exact name match |

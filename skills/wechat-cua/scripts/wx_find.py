@@ -12,6 +12,8 @@ two screens in a row are the same.
                             chat title from a fresh screenshot
   --ime-timeout SECONDS     longest wait for the user to stop typing before
                             each scroll or click (default 120)
+  --scroll-backend MODE     auto (default: trackpad if PostEvent permitted,
+                            else cua), trackpad, or cua
 
 To search contacts instead of chats, click the Contacts icon in WeChat's
 sidebar first (a background click works). In the contacts list, --open shows
@@ -47,6 +49,7 @@ import tempfile
 import time
 
 import ime_busy
+import wx_scroll
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SESSION = "wxfind"
@@ -90,6 +93,43 @@ def cua(tool, args):
     return json.loads(out)
 
 
+def choose_scroll_backend(requested):
+    if requested == "auto":
+        return "trackpad" if wx_scroll.can_post_events() else "cua"
+    return requested
+
+
+def scroll_list(backend, pid, wid, frame, sx_px, sy_px, scale, direction, pixels, cua_amount, duration=0.32):
+    if backend == "trackpad":
+        wait_ime()
+        res, code = wx_scroll.scroll_window(
+            direction,
+            pixels=pixels,
+            x=sx_px,
+            y=sy_px,
+            coord_space="screenshot-px",
+            scale=scale,
+            pid=pid,
+            window_id=wid,
+            window_frame=frame,
+            mode="pixel",
+            duration=duration,
+            momentum=False,
+            wait_for_ime=False,
+        )
+        if code != 0:
+            raise RuntimeError(json.dumps(res, ensure_ascii=False))
+        return res
+    return cua("scroll", {
+        "pid": pid,
+        "window_id": wid,
+        "x": sx_px,
+        "y": sy_px,
+        "direction": direction,
+        "amount": cua_amount,
+    })
+
+
 def norm(s):
     return KEEP.sub("", TIME_TAIL.sub("", s)).lower()
 
@@ -116,6 +156,18 @@ def main():
     args = sys.argv[1:]
     do_open = "--open" in args
     args = [a for a in args if a != "--open"]
+    scroll_backend_req = "auto"
+    if "--scroll-backend" in args:
+        i = args.index("--scroll-backend")
+        try:
+            scroll_backend_req = args[i + 1]
+        except IndexError:
+            print(__doc__)
+            return 2
+        if scroll_backend_req not in ("auto", "trackpad", "cua"):
+            print(__doc__)
+            return 2
+        del args[i:i + 2]
     if "--ime-timeout" in args:
         i = args.index("--ime-timeout")
         try:
@@ -132,6 +184,7 @@ def main():
         print(json.dumps({"error": "empty_name"}))
         return 2
 
+    backend = choose_scroll_backend(scroll_backend_req)
     geo = json.loads(subprocess.run([sys.executable, os.path.join(HERE, "wx_uncover.py")],
                                     capture_output=True, text=True, check=True).stdout)
     if geo.get("error") or (geo.get("covered") and not geo.get("peek")):
@@ -140,20 +193,27 @@ def main():
     pid, wid = geo["pid"], geo["window_id"]
     tmp = tempfile.mkdtemp(prefix="wxfind_")
     png = os.path.join(tmp, "s.png")
-    res = {"name": name, "found": False, "matches": [], "screens": 0}
+    res = {"name": name, "found": False, "matches": [], "screens": 0, "scroll_backend": backend}
     moved = False
     try:
+        active_frame = geo["original"]
         if geo.get("peek"):
             p = geo["peek"]
             cua("set_window_frame", {"pid": pid, "window_id": wid, **p})
+            active_frame = p
             moved = True
             time.sleep(0.4)
         shot(pid, wid, png)                       # also gives this session pixel context
         scale = int(subprocess.run(["sips", "-g", "pixelWidth", png], capture_output=True,
                                    text=True).stdout.split()[-1]) / geo["original"]["width"]
         sx, sy = SCROLL_X * scale, 400 * scale
-        cua("scroll", {"pid": pid, "window_id": wid, "x": sx, "y": sy,
-                       "direction": "up", "amount": 50})
+        if backend == "trackpad":
+            for _ in range(2):
+                scroll_list(backend, pid, wid, active_frame, sx, sy, scale,
+                            "up", pixels=2200, cua_amount=50, duration=0.25)
+        else:
+            scroll_list(backend, pid, wid, active_frame, sx, sy, scale,
+                        "up", pixels=2200, cua_amount=50)
         time.sleep(0.5)
         box = (LIST_X0 * scale, LIST_Y0 * scale, LIST_X1 * scale, 10000)
         prev = None
@@ -170,8 +230,8 @@ def main():
             if texts == prev:
                 break
             prev = texts
-            cua("scroll", {"pid": pid, "window_id": wid, "x": sx, "y": sy,
-                           "direction": "down", "amount": 5})
+            scroll_list(backend, pid, wid, active_frame, sx, sy, scale,
+                        "down", pixels=280, cua_amount=5, duration=0.32)
             time.sleep(0.5)
         if res["found"] and len(res["matches"]) > 1:
             print(json.dumps(res, ensure_ascii=False))
