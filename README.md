@@ -44,7 +44,7 @@ cp -R wechat-cua/skills/wechat-cua ~/.agents/skills/    # Codex 等读 ~/.agents
 | :--- | :--- | :--- |
 | 读消息 | ✅ 后台 | 窗口露出一条边（最少 4 点）再截图，和前台截图逐像素一致，只差输入光标 |
 | 点开会话 | ✅ 后台 | 真鼠标停在 A 行，后台点 B 行，打开的是 B：微信认事件坐标，不认真鼠标 |
-| 翻聊天记录、翻会话列表 | ✅ 后台 | 后台滚动后露边截图，前台核对一致 |
+| 翻聊天记录、翻会话列表 | ✅ 后台 | 两种方式：1）`wx_scroll.py` 用 CoreGraphics 连续触控板事件序列 + `CGEventPostToPid` 投递给微信进程（不切前台、不动鼠标；需宿主有辅助功能权限，已完成事件字段/NSEvent/dry-run 校验，待微信开启时按工作流实测）；2）回退 Cua `scroll`（后台滚动后露边截图，前台核对一致） |
 | 往当前会话打字、粘贴 | ✅ 后台 | `type_text` 和粘贴都进了当前会话的输入框 |
 | 发送 | ✅ 后台，你确认后 | 在文件传输助手发了一条测试消息：回车一次，气泡出现，前台核对一致 |
 | 发文件、图片 | ⚠️ 只测到输入框 | 图片和 zip 文件都粘进了输入框；没有发出 |
@@ -125,9 +125,11 @@ list_windows({app: "WeChat"})
 set_window_frame({pid: 4242, window_id: 12345, x: 529, y: 267, width: 914, height: 638})
 get_window_state({pid: 4242, window_id: 12345, include_accessibility_tree: false})
 
-// 后台点开一个会话、翻记录
+// 后台点开一个会话；翻聊天记录推荐使用连续触控板滚动（纯后台，不依赖窗口焦点）
 run_steps({pid: 4242, window_id: 12345, delivery_mode: "background",
   steps: [{tool: "click", args: {x: 300, y: 387}}]})
+// 终端执行：python3 skills/wechat-cua/scripts/wx_scroll.py up --pane chat --pixels 480
+// 若宿主缺少辅助功能权限，可回退 Cua scroll：
 scroll({pid: 4242, window_id: 12345, x: 750, y: 460, direction: "up", amount: 10})
 
 // 后台往当前会话打字；你确认标题和内容后，才按一次回车
@@ -155,6 +157,8 @@ python3 skills/wechat-cua/scripts/wx_find.py "文件传输助手" --open
 1. 让微信「以为自己是活动窗口」，但不把窗口提到最前（左上角红黄绿按钮从灰变彩色）。
 2. 把鼠标事件直接投给微信进程（`SLEventPostToPid`），不经过真鼠标，所以你的鼠标不动。
 
+**纯后台触控板滚动怎么做到（`wx_scroll.py`）。** 普通离散滚轮事件在后台操作新版 Qt 微信时容易丢帧或滚不动。参考 [@unixzii](https://x.com/unixzii/status/2132849057978818857) 的思路，`wx_scroll.py` 用 CoreGraphics 的 `CGEventCreateScrollWheelEvent2`（`kCGScrollEventUnitPixel`）构造约 0.55s、~40 个事件的连续触控板手势序列：设置 `kCGScrollWheelEventIsContinuous=1`、手指阶段 `CGScrollPhase`（`Began → Changed* → Ended`）与可选惯性阶段 `CGMomentumScrollPhase`（`Begin → Continue* → End`），把事件坐标（`CGEventSetLocation`）对准微信主窗口内的目标区域（如右侧聊天区或左侧列表），再通过 `CGEventPostToPid` 直接投递给微信进程。微信全程保持在后台，真鼠标不动；读取变化后的内容需配合 `wx_uncover.py` 露边拿新画面。前提是运行脚本的终端或宿主进程已获得 macOS「辅助功能」权限（否则退出码 6，自动回退 Cua `scroll`）。
+
 **打字为什么进当前会话。** 推测：`type_text` 按进程投递按键时，只要有会话打开，微信就把按键交给这个会话的输入框，不管搜索框里有没有光标。在「通讯录」页（右边没有聊天输入框），后台打的字进了搜索框。前台键盘事件走系统的正常路径，交给真正有焦点的控件，所以能进搜索框。
 
 ## 对标 WorkBuddy
@@ -166,7 +170,7 @@ python3 skills/wechat-cua/scripts/wx_find.py "文件传输助手" --open
 | 拿新画面 | 按窗口号截图（`CGWindowListCreateImage`）；先按 pid 发「App 已激活」和窗口焦点事件，再反复截图等重绘。对被挡住的微信是否有效，没有实测 | 露边截图，与前台逐像素一致。用 Cua 做同类的「不升窗激活」（后台点一下标题栏空白处，红黄绿变彩色），被完全挡住的窗口仍是旧画面 |
 | 读文字 | 没有 OCR（不链接 Vision 框架）；默认模式下截图只交给云端模型，主 agent 拿不到图 | macOS 自带 Vision OCR，截图不出本机 |
 | 点击 | 按 pid 投递，带目标窗口号，不动鼠标；点击前后比对截图 | Cua 后台点击，同一类做法；点完用新画面核对 |
-| 滚动 | 微信走普通像素滚轮按 pid 投递，先发一次鼠标移动（不是触控板式分阶段滚动） | Cua 后台滚动，同一类做法，聊天区和会话列表都实测有效 |
+| 滚动 | 微信走普通像素滚轮按 pid 投递，先发一次鼠标移动（不是触控板式分阶段滚动） | `wx_scroll.py` 直接构造连续触控板事件序列（含 `ScrollPhase` / `MomentumPhase` 与目标坐标）按 pid 投递，不动真鼠标；无 PostEvent 权限时自动回退 Cua 后台 `scroll` |
 | 打字 | AX 写值或按 pid 投递 Unicode 按键；后台不走剪贴板 | Cua `type_text`，同一类做法；长文本用剪贴板，用完完整还原 |
 | 回车发送 | 回车被单独标为「无法校验」，走另一条投递路径 | 后台按一次回车，发出了，新画面核对 |
 | 找联系人 | 没有专门工具，云端模型看图指挥「点搜索框、打字、点结果」 | 工作流 2：后台滚列表 + OCR，名字完全一致才后台点开 |
