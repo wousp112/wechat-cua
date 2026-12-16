@@ -12,6 +12,8 @@ Usage:
   wx_scroll.py down --pane list --pixels 280
   wx_scroll.py up --x 650 --y 400          # window-local points
   wx_scroll.py up --x 1300 --y 800 --coord-space screenshot-px
+  wx_scroll.py up --mode trackpad          # force phased trackpad sequence
+  wx_scroll.py down --mode pixel           # force phase=0 pixel wheel sequence
   wx_scroll.py up --dry-run                # print plan JSON without posting
 
 Exit codes:
@@ -89,6 +91,9 @@ cg.CGEventCreateScrollWheelEvent2.argtypes = [
 cg.CGEventSetLocation.argtypes = [vp, CGPoint]
 cg.CGEventGetLocation.restype = CGPoint
 cg.CGEventGetLocation.argtypes = [vp]
+cg.CGEventSetWindowLocation.argtypes = [vp, CGPoint]
+cg.CGEventGetWindowLocation.restype = CGPoint
+cg.CGEventGetWindowLocation.argtypes = [vp]
 cg.CGEventSetIntegerValueField.argtypes = [vp, ctypes.c_uint32, ctypes.c_int64]
 cg.CGEventGetIntegerValueField.restype = ctypes.c_int64
 cg.CGEventGetIntegerValueField.argtypes = [vp, ctypes.c_uint32]
@@ -119,6 +124,7 @@ CF_NUMBER_DOUBLE = 13
 CG_SCROLL_UNIT_PIXEL = 0
 CG_EVENT_SOURCE_HID_SYSTEM = 1
 
+FIELD_WINDOW_NUMBER = 51
 FIELD_SCROLL_IS_CONTINUOUS = 88
 FIELD_SCROLL_PHASE = 99
 FIELD_SCROLL_MOMENTUM_PHASE = 123
@@ -365,7 +371,41 @@ def build_scroll_sequence(direction, pixels=480, steps=None, momentum=True):
     return events
 
 
-def create_scroll_cg_event(source, gx, gy, scroll_phase, momentum_phase, dy, dx):
+def build_pixel_sequence(direction, pixels=480, steps=None, chunk=48):
+    """Build a phase=0 continuous pixel wheel sequence for WeChat's left list."""
+    if direction not in ("up", "down", "left", "right"):
+        raise ValueError(f"unsupported direction: {direction}")
+    pixels = int(pixels)
+    if pixels <= 0:
+        raise ValueError("pixels must be > 0")
+    vertical = direction in ("up", "down")
+    sign = 1 if direction in ("up", "left") else -1
+    signed_total = sign * pixels
+    n = max(1, min(pixels, int(steps) if steps is not None else max(1, math.ceil(pixels / float(chunk)))))
+    deltas = _distribute_deltas(signed_total, [1.0] * n)
+    events = [
+        (0, 0, val if vertical else 0, 0 if vertical else val)
+        for val in deltas
+    ]
+    assert sum(e[2] for e in events) == (signed_total if vertical else 0)
+    assert sum(e[3] for e in events) == (0 if vertical else signed_total)
+    return events
+
+
+def choose_scroll_mode(requested_mode, pane, lx, frame_width):
+    """Resolve auto mode: phased trackpad for chat/center, phase=0 pixel for left list."""
+    if requested_mode in ("trackpad", "pixel"):
+        return requested_mode
+    if pane == "list":
+        return "pixel"
+    if lx is not None and frame_width > 0 and lx < frame_width * 0.42:
+        return "pixel"
+    return "trackpad"
+
+
+def create_scroll_cg_event(
+    source, gx, gy, scroll_phase, momentum_phase, dy, dx, window_id=None, lx=None, ly=None
+):
     """Create a configured CoreGraphics trackpad scroll event (caller must CFRelease)."""
     ev = cg.CGEventCreateScrollWheelEvent2(
         source, CG_SCROLL_UNIT_PIXEL, 2, int(dy), int(dx), 0
@@ -373,20 +413,28 @@ def create_scroll_cg_event(source, gx, gy, scroll_phase, momentum_phase, dy, dx)
     if not ev:
         raise RuntimeError("CGEventCreateScrollWheelEvent2 returned NULL")
     cg.CGEventSetLocation(ev, CGPoint(float(gx), float(gy)))
+    if window_id is not None:
+        cg.CGEventSetIntegerValueField(ev, FIELD_WINDOW_NUMBER, int(window_id))
+    # Must run after CGEventSetLocation, which resets WindowLocation to (-1, -1).
+    if lx is not None and ly is not None:
+        cg.CGEventSetWindowLocation(ev, CGPoint(float(lx), float(ly)))
     cg.CGEventSetIntegerValueField(ev, FIELD_SCROLL_IS_CONTINUOUS, 1)
     cg.CGEventSetIntegerValueField(ev, FIELD_SCROLL_PHASE, int(scroll_phase))
     cg.CGEventSetIntegerValueField(ev, FIELD_SCROLL_MOMENTUM_PHASE, int(momentum_phase))
     return ev
 
 
-def dispatch_scroll(pid, gx, gy, events, duration=0.55):
+def dispatch_scroll(pid, gx, gy, events, duration=0.55, window_id=None, lx=None, ly=None):
     """Post a sequence of trackpad scroll events to `pid` via CGEventPostToPid."""
     src = cg.CGEventSourceCreate(CG_EVENT_SOURCE_HID_SYSTEM)
     interval = max(0.0, float(duration)) / max(1, len(events) - 1) if len(events) > 1 else 0.0
     t0 = time.monotonic()
     try:
         for idx, (sphase, mphase, dy, dx) in enumerate(events):
-            ev = create_scroll_cg_event(src, gx, gy, sphase, mphase, dy, dx)
+            ev = create_scroll_cg_event(
+                src, gx, gy, sphase, mphase, dy, dx,
+                window_id=window_id, lx=lx, ly=ly,
+            )
             try:
                 cg.CGEventPostToPid(int(pid), ev)
             finally:
@@ -427,7 +475,9 @@ def scroll_window(
     coord_space="local-pt",
     scale=None,
     pid=None,
+    window_id=None,
     window_frame=None,
+    mode="auto",
     steps=None,
     duration=0.55,
     momentum=True,
@@ -438,18 +488,26 @@ def scroll_window(
     """High-level entry point for background WeChat trackpad scrolling."""
     if window_frame is None or pid is None:
         if coord_space == "global-pt" and pid is not None and x is not None and y is not None:
-            win = {"pid": int(pid), "window_id": None, "frame": {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0}}
+            win = {"pid": int(pid), "window_id": window_id, "frame": {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0}}
         else:
             win = find_wechat_window(target_pid=pid)
             if not win:
                 return {"ok": False, "error": "wechat_main_window_not_found"}, 1
     else:
-        win = {"pid": int(pid), "window_id": None, "frame": window_frame}
+        win = {"pid": int(pid), "window_id": window_id, "frame": window_frame}
 
     gx, gy = resolve_target_point(
         win["frame"], pane=pane, x=x, y=y, coord_space=coord_space, scale=scale
     )
-    events = build_scroll_sequence(direction, pixels=pixels, steps=steps, momentum=momentum)
+    lx = (gx - win["frame"]["x"]) if win["frame"]["width"] > 0 else None
+    ly = (gy - win["frame"]["y"]) if win["frame"]["height"] > 0 else None
+    resolved_mode = choose_scroll_mode(mode, pane, lx, win["frame"]["width"])
+    if resolved_mode == "pixel":
+        events = build_pixel_sequence(direction, pixels=pixels, steps=steps)
+        eff_duration = min(float(duration), max(0.05, len(events) * 0.02)) if duration > 0 else 0.0
+    else:
+        events = build_scroll_sequence(direction, pixels=pixels, steps=steps, momentum=momentum)
+        eff_duration = float(duration)
 
     result = {
         "ok": True,
@@ -458,14 +516,15 @@ def scroll_window(
         "window_frame": win["frame"],
         "target": {"x": round(gx, 2), "y": round(gy, 2)},
         "direction": direction,
+        "mode": resolved_mode,
         "pixels": int(pixels),
         "events": len(events),
-        "momentum": bool(momentum and any(e[1] != 0 for e in events)),
+        "momentum": bool(resolved_mode == "trackpad" and momentum and any(e[1] != 0 for e in events)),
         "dry_run": bool(dry_run),
     }
 
     if dry_run:
-        result["duration_s"] = round(float(duration), 4)
+        result["duration_s"] = round(eff_duration, 4)
         result["total_dy"] = sum(e[2] for e in events)
         result["total_dx"] = sum(e[3] for e in events)
         result["events_preview"] = [
@@ -492,7 +551,10 @@ def scroll_window(
                 "note": "the user kept typing or dictating; nothing was posted",
             }, 5
 
-    elapsed = dispatch_scroll(win["pid"], gx, gy, events, duration=duration)
+    elapsed = dispatch_scroll(
+        win["pid"], gx, gy, events, duration=eff_duration,
+        window_id=win["window_id"], lx=lx, ly=ly,
+    )
     result["duration_s"] = elapsed
     return result, 0
 
@@ -517,6 +579,7 @@ def parse_args(argv):
     ap.add_argument("--steps", type=int, default=None, help="Target movement event count (default 38 with momentum, 24 without)")
     ap.add_argument("--duration", type=float, default=0.55, help="Total gesture duration in seconds (default 0.55)")
     ap.add_argument("--no-momentum", action="store_true", help="Disable trailing trackpad momentum phase")
+    ap.add_argument("--mode", choices=["auto", "trackpad", "pixel"], default="auto", help="Event mode: auto (trackpad for chat/center, pixel for list), trackpad, or pixel")
     ap.add_argument("--pane", choices=["chat", "list", "center"], default="chat", help="Preset window region when --x/--y omitted (default chat)")
     ap.add_argument("--x", type=float, default=None, help="Target X coordinate")
     ap.add_argument("--y", type=float, default=None, help="Target Y coordinate")
@@ -528,6 +591,7 @@ def parse_args(argv):
     )
     ap.add_argument("--scale", type=float, default=None, help="Override backing scale factor for screenshot-px")
     ap.add_argument("--pid", type=int, default=None, help="Explicit target PID (defaults to WeChat)")
+    ap.add_argument("--window-id", type=int, default=None, help="Explicit target CGWindowID (auto-detected when omitted)")
     ap.add_argument("--ime-timeout", type=float, default=120.0, help="Seconds to wait for user IME idle (default 120)")
     ap.add_argument("--no-ime-wait", action="store_true", help="Skip ime_busy wait check")
     ap.add_argument("--dry-run", action="store_true", help="Return planned event sequence JSON without posting")
@@ -561,6 +625,8 @@ def main(argv=None):
         coord_space=args.coord_space,
         scale=args.scale,
         pid=args.pid,
+        window_id=args.window_id,
+        mode=args.mode,
         steps=args.steps,
         duration=args.duration,
         momentum=not args.no_momentum,

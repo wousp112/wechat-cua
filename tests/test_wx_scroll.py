@@ -71,6 +71,17 @@ class TestBuildScrollSequence(unittest.TestCase):
             self.assertEqual(seq[-1], (wx_scroll.SCROLL_PHASE_ENDED, 0, 0, 0))
             self.assertTrue(all(e[2] > 0 for e in seq[:-1]))
 
+    def test_pixel_sequence_and_auto_mode(self):
+        seq = wx_scroll.build_pixel_sequence("down", pixels=480)
+        self.assertEqual(len(seq), 10)
+        self.assertEqual(sum(e[2] for e in seq), -480)
+        self.assertTrue(all(e[0] == 0 and e[1] == 0 for e in seq))
+
+        self.assertEqual(wx_scroll.choose_scroll_mode("auto", "chat", 600.0, 900.0), "trackpad")
+        self.assertEqual(wx_scroll.choose_scroll_mode("auto", "list", 210.0, 900.0), "pixel")
+        self.assertEqual(wx_scroll.choose_scroll_mode("auto", "chat", 210.0, 900.0), "pixel")
+        self.assertEqual(wx_scroll.choose_scroll_mode("trackpad", "list", 210.0, 900.0), "trackpad")
+
     def test_invalid_inputs(self):
         with self.assertRaises(ValueError):
             wx_scroll.build_scroll_sequence("diagonal", pixels=100)
@@ -90,11 +101,21 @@ class TestCoreGraphicsEventConstruction(unittest.TestCase):
                 momentum_phase=wx_scroll.MOMENTUM_NONE,
                 dy=-18,
                 dx=0,
+                window_id=12345,
+                lx=111.5,
+                ly=289.25,
             )
             try:
                 loc = wx_scroll.cg.CGEventGetLocation(ev)
+                wloc = wx_scroll.cg.CGEventGetWindowLocation(ev)
                 self.assertAlmostEqual(loc.x, 640.5, places=3)
                 self.assertAlmostEqual(loc.y, 420.25, places=3)
+                self.assertAlmostEqual(wloc.x, 111.5, places=3)
+                self.assertAlmostEqual(wloc.y, 289.25, places=3)
+                self.assertEqual(
+                    wx_scroll.cg.CGEventGetIntegerValueField(ev, wx_scroll.FIELD_WINDOW_NUMBER),
+                    12345,
+                )
                 self.assertEqual(
                     wx_scroll.cg.CGEventGetIntegerValueField(ev, wx_scroll.FIELD_SCROLL_IS_CONTINUOUS),
                     1,
@@ -260,7 +281,9 @@ class TestWxFindScrollIntegration(unittest.TestCase):
                 coord_space="screenshot-px",
                 scale=2.0,
                 pid=4242,
+                window_id=123,
                 window_frame=frame,
+                mode="pixel",
                 duration=0.32,
                 momentum=False,
                 wait_for_ime=False,

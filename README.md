@@ -44,7 +44,7 @@ cp -R wechat-cua/skills/wechat-cua ~/.agents/skills/    # Codex 等读 ~/.agents
 | :--- | :--- | :--- |
 | 读消息 | ✅ 后台 | 窗口露出一条边（最少 4 点）再截图，和前台截图逐像素一致，只差输入光标 |
 | 点开会话 | ✅ 后台 | 真鼠标停在 A 行，后台点 B 行，打开的是 B：微信认事件坐标，不认真鼠标 |
-| 翻聊天记录、翻会话列表 | ✅ 后台 | 两种方式：1）`wx_scroll.py` 用 CoreGraphics 连续触控板事件序列 + `CGEventPostToPid` 投递给微信进程（不切前台、不动鼠标；需宿主有辅助功能权限，已完成事件字段/NSEvent/dry-run 校验，待微信开启时按工作流实测）；2）回退 Cua `scroll`（后台滚动后露边截图，前台核对一致） |
+| 翻聊天记录、翻会话列表 | ✅ 后台 | 两种方式：1）`wx_scroll.py` 用 CoreGraphics + `CGEventPostToPid` 附带窗口号与窗口内坐标纯后台滚动（需宿主有辅助功能权限；在微信 4.1.8 完全被遮挡后台实测：聊天区与左侧列表均往返滚动成功且未抢前台）；2）回退 Cua `scroll`（后台滚动后露边截图，前台核对一致） |
 | 往当前会话打字、粘贴 | ✅ 后台 | `type_text` 和粘贴都进了当前会话的输入框 |
 | 发送 | ✅ 后台，你确认后 | 在文件传输助手发了一条测试消息：回车一次，气泡出现，前台核对一致 |
 | 发文件、图片 | ⚠️ 只测到输入框 | 图片和 zip 文件都粘进了输入框；没有发出 |
@@ -157,7 +157,7 @@ python3 skills/wechat-cua/scripts/wx_find.py "文件传输助手" --open
 1. 让微信「以为自己是活动窗口」，但不把窗口提到最前（左上角红黄绿按钮从灰变彩色）。
 2. 把鼠标事件直接投给微信进程（`SLEventPostToPid`），不经过真鼠标，所以你的鼠标不动。
 
-**纯后台触控板滚动怎么做到（`wx_scroll.py`）。** 普通离散滚轮事件在后台操作新版 Qt 微信时容易丢帧或滚不动。参考 [@unixzii](https://x.com/unixzii/status/2132849057978818857) 的思路，`wx_scroll.py` 用 CoreGraphics 的 `CGEventCreateScrollWheelEvent2`（`kCGScrollEventUnitPixel`）构造约 0.55s、~40 个事件的连续触控板手势序列：设置 `kCGScrollWheelEventIsContinuous=1`、手指阶段 `CGScrollPhase`（`Began → Changed* → Ended`）与可选惯性阶段 `CGMomentumScrollPhase`（`Begin → Continue* → End`），把事件坐标（`CGEventSetLocation`）对准微信主窗口内的目标区域（如右侧聊天区或左侧列表），再通过 `CGEventPostToPid` 直接投递给微信进程。微信全程保持在后台，真鼠标不动；读取变化后的内容需配合 `wx_uncover.py` 露边拿新画面。前提是运行脚本的终端或宿主进程已获得 macOS「辅助功能」权限（否则退出码 6，自动回退 Cua `scroll`）。
+**纯后台触控板滚动怎么做到（`wx_scroll.py`）。** 参考 [@unixzii](https://x.com/unixzii/status/2132849057978818857) 的思路，`wx_scroll.py` 用 CoreGraphics 的 `CGEventCreateScrollWheelEvent2`（`kCGScrollEventUnitPixel`）配合 `CGEventPostToPid` 在纯后台滚动新版微信：`--mode auto` 对聊天区构造约 0.55s、~40 个事件的连续触控板手势序列（`kCGScrollWheelEventIsContinuous=1`、`CGScrollPhase` `Began → Changed* → Ended` 与可选 `CGMomentumScrollPhase`），对左侧会话列表自动使用 `ScrollPhase=0` 连续像素事件（实测微信 4.1.8 左侧列表不响应非零 `ScrollPhase`）。同时为事件写入目标窗口号（`field 51`）与窗口内坐标（`CGEventSetWindowLocation`），即使微信主窗口被完全遮挡或存在隐藏辅助窗口也能准确命中滚动区域。微信全程保持在后台，真鼠标不动；读取变化后的内容需配合 `wx_uncover.py` 露边拿新画面。前提是运行脚本的终端或宿主进程已获得 macOS「辅助功能」权限（否则退出码 6，自动回退 Cua `scroll`）。
 
 **打字为什么进当前会话。** 推测：`type_text` 按进程投递按键时，只要有会话打开，微信就把按键交给这个会话的输入框，不管搜索框里有没有光标。在「通讯录」页（右边没有聊天输入框），后台打的字进了搜索框。前台键盘事件走系统的正常路径，交给真正有焦点的控件，所以能进搜索框。
 

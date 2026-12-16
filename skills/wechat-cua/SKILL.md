@@ -35,8 +35,8 @@ description: 用 Cua Driver 在 Mac 宿主机后台操控微信（WeChat for Mac
 | 脚本 | 作用 |
 | :--- | :--- |
 | `wx_state.sh` | 打印 时间、微信 pid、崩溃文件数、前台程序 |
-| `wx_uncover.py` | 算出让微信窗口露出一条边的最小移动；`--shot 文件.png` 直接拍一张新画面并把窗口挪回原处 |
-| `wx_scroll.py` | 用 CoreGraphics 连续触控板事件序列（`CGEventCreateScrollWheelEvent2` + `CGEventPostToPid`）在纯后台平滑滚动聊天区或列表；需要宿主终端有辅助功能权限 |
+| `wx_uncover.py` | 算出让微信窗口露出一条边的最小移动（优先选在当前屏幕/桌面可见的主窗口）；`--shot 文件.png` 直接拍一张新画面并把窗口挪回原处 |
+| `wx_scroll.py` | 用 CoreGraphics（`CGEventCreateScrollWheelEvent2` + `CGEventPostToPid` + `window_id` 定位）在纯后台滚动聊天区或列表：`--mode auto` 对聊天区发连续触控板相位序列、对左侧列表发 `phase=0` 连续像素事件；需要宿主终端有辅助功能权限 |
 | `wx_ocr.sh` | 用 macOS 自带的 Vision 识别截图里的文字，按从上到下输出 `y x 文字` |
 | `wx_clip.sh` | 完整保存、还原剪贴板（所有类型，不只文字） |
 | `wx_find.py` | 按名字在左侧列表里找会话或联系人（后台滚动 + OCR），`--open` 找到后后台点开；默认优先走 `wx_scroll` 触控板滚动，无 PostEvent 权限时自动回退 `cua-driver scroll` |
@@ -172,7 +172,7 @@ python3 scripts/wx_scroll.py up --pane list --pixels 1600 --no-momentum
 2. 回到最新：聊天区如果显示「N 条新消息」之类的按钮就点它；否则在聊天区后台向下滚到底（`python3 scripts/wx_scroll.py down --pane chat --pixels 1600`）。
 3. 拿新画面（如用 `wx_uncover.py --shot` 露边截图），OCR 聊天区，记下这一屏的消息（按 y 排好；靠右的是用户自己）。
 4. 不够 N 条：在聊天区后台向上滚一屏（`python3 scripts/wx_scroll.py up --pane chat --pixels 480`），再拿新画面、OCR。和上一屏重叠的行去掉。重复到够 N 条或到顶（连续两屏一样）。
-   - `wx_scroll.py` 默认带惯性尾帧（约 40 个事件 / 0.55 秒，可用 `--no-momentum` 关闭）；若运行脚本的宿主缺少辅助功能权限（退出码 6），改用 `cua-driver` 的 `scroll`（`amount: 5`）。
+   - `wx_scroll.py` 对聊天区默认发带惯性尾帧的触控板相位序列（约 40 个事件 / 0.55 秒，可用 `--no-momentum` 关闭），对左侧列表自动切为 `phase=0` 连续像素序列（实测微信 4.1.8 左侧列表仅响应 `phase=0`）；若运行脚本的宿主缺少辅助功能权限（退出码 6），改用 `cua-driver` 的 `scroll`（`amount: 5`）。
    - 被完全遮挡时 Qt 不重绘，但后台滚动仍会推进；每次滚动后用 `wx_uncover.py --shot` 或在 `peek` 状态下截图即可看到最新画面。
 5. 总结时写清楚：谁说的（群聊里昵称在气泡上方）、时间分隔条（如「星期五 23:42」）、图片/视频/文件只记类型。看不清的就说看不清，不猜。
 6. 读完后在聊天区向下滚回底部，把窗口位置还原。

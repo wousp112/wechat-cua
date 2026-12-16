@@ -84,7 +84,14 @@ def main():
     if not mains:
         print(json.dumps({"error": "wechat_main_window_not_found"}))
         return 1
-    me = max(mains, key=lambda w: w["bounds"]["width"] * w["bounds"]["height"])
+    me = max(
+        mains,
+        key=lambda w: (
+            bool(w.get("is_on_screen")),
+            bool(w.get("on_current_space", True)),
+            w["bounds"]["width"] * w["bounds"]["height"],
+        ),
+    )
     b = me["bounds"]
     orig = {k: b[k] for k in ("x", "y", "width", "height")}
     res = {"pid": me["pid"], "window_id": me["window_id"], "original": orig}
